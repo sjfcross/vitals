@@ -31,6 +31,20 @@ serve(async (req) => {
 
   try {
     const accessToken = await getAccessToken()
+
+    // Optional body { dataType, pageSize, pageToken, filter }: return one raw page of that data type.
+    const probeBody = await req.json().catch(() => ({}))
+    if (probeBody.dataType) {
+      const url = new URL(`https://health.googleapis.com/v4/users/me/dataTypes/${probeBody.dataType}/dataPoints`)
+      url.searchParams.set('page_size', String(probeBody.pageSize ?? 5))
+      if (probeBody.pageToken) url.searchParams.set('page_token', probeBody.pageToken)
+      if (probeBody.filter) url.searchParams.set('filter', probeBody.filter)
+      const resp = await fetch(url.toString(), { headers: { 'Authorization': `Bearer ${accessToken}` } })
+      return new Response(JSON.stringify({ status: resp.status, data: await resp.json() }, null, 2), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
     const today = new Date().toISOString().split('T')[0]
     const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString().split('T')[0]
 

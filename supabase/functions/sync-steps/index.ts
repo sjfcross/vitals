@@ -100,7 +100,6 @@ Deno.serve(async (req) => {
       JSON.stringify({
         synced: rows.length,
         rows,
-        rawResponse: ghData, // full response for debugging
         upsertError,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
