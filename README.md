@@ -139,7 +139,7 @@ Base path is `/vitals/` (set in `vite.config.js`). PWA manifest points `start_ur
 
 Two things that will waste hours if you don't know them upfront:
 
-1. **Type names are kebab-case in the URL path.** `active-minutes`, `heart-rate`, `resting-heart-rate` — not underscores. `steps` and `distance` happen to have no separator so they look the same either way, which hides this rule until you try a multi-word type. Wrong format gives `INVALID_PARENT_DATA_TYPE_COLLECTION` with no hint about casing.
+1. **Type names are kebab-case in the URL path.** `active-minutes`, `heart-rate`, `daily-resting-heart-rate` — not underscores (a bare `resting-heart-rate` returns 400). `steps` and `distance` happen to have no separator so they look the same either way, which hides this rule until you try a multi-word type. Wrong format gives `INVALID_PARENT_DATA_TYPE_COLLECTION` with no hint about casing.
 
 2. **`active-minutes` has a hard 14-day window limit.** The API returns `INVALID_ROLLUP_QUERY_DURATION` if `window_size_days × number_of_days > 14`. The default 30-day range trips this every time. Cap `active-minutes` requests to a 14-day window.
 
@@ -293,9 +293,9 @@ The app calls every edge function with a raw `fetch` that sends **only `Content-
 |---|---|---|---|---|
 | `km` | `distance` | `dailyRollUp` | `distance.millimetersSum` | Divide by 1,000,000 for km |
 | `active_minutes` | `active-minutes` | `dailyRollUp` | `activeMinutes.activeMinutesRollupByActivityLevel[*].activeMinutesSum` | Sum across all levels; 14-day cap |
-| `resting_hr_bpm` | `heart-rate` | `dailyRollUp` | `heartRate.beatsPerMinuteAvg` | Daily average HR |
-| `hrv_rmssd` | `heart-rate-variability` | `list` (paginated) | `heartRateVariability.rootMeanSquareOfSuccessiveDifferencesMilliseconds` | Averaged per day; Google Health only retains ~1 night of raw points |
-| `spo2_pct` | `oxygen-saturation` | `list` (paginated) | `oxygenSaturation.percentage` | Min per day (catches overnight dips); readings below 80% filtered as artifacts |
+| `resting_hr_bpm` | `daily-resting-heart-rate` | `list` (filtered) | `dailyRestingHeartRate.beatsPerMinute` | Fitbit's real resting HR, about 10 bpm below the all-day average stored before 2026-11-06 |
+| `hrv_rmssd` | `heart-rate-variability` | `list` (filtered) | `heartRateVariability.rootMeanSquareOfSuccessiveDifferencesMilliseconds` | Averaged per day; Google Health only retains ~1 night of raw points |
+| `spo2_pct` | `oxygen-saturation` | `list` (filtered) | `oxygenSaturation.percentage` | Min per day (catches overnight dips); readings below 80% filtered as artifacts |
 
 ### Data type name gotcha — sampleTime path
 
@@ -363,7 +363,9 @@ Source: `supabase/functions/sync-extras/index.ts`. Deployed with `verify_jwt: fa
 supabase functions deploy sync-extras --project-ref rkxorbsusqfhlhrlajlj --no-verify-jwt
 ```
 
-Default: 30-day window (active-minutes capped to 14). HRV/SpO2 paginate through all available points via `page_size=200` + `page_token`. Returns `{ synced, rows, upsertError }`.
+Default: 30-day window (active-minutes capped to 14). List metrics use a server-side `filter` with `page_size=10000`, so a run takes 2-4 s (it took ~147 s when it paged the full SpO2 history). Filter fields are snake_case, e.g. `oxygen_saturation.sample_time.civil_time` or `daily_resting_heart_rate.date`; camelCase returns 400. Returns `{ synced, rows, upsertError, failed }`, where `failed` names any metric Google refused.
+
+For explicit date ranges, one call fetches at most 14 days of active minutes, so backfill in 14-day chunks. Re-syncing old dates also rewrites stored values with what Google returns today: June SpO2 minimums came back higher than stored in a 2026-11-06 test because Google no longer returns the low readings.
 
 ### Troubleshooting: resting HR (or any metric) goes stale in the recovery graph
 
@@ -390,34 +392,15 @@ select id, status_code, content::jsonb->>'synced' as synced, error_msg
   from net._http_response order by id desc limit 5;                                   -- what the function returned
 -- to remove: select cron.unschedule('nightly-sync-extras');
 ```
-**Gotcha:** `net.http_post` defaults to a **5000 ms timeout**, but `sync-extras` takes ~8s (paginated Google calls). The job sets `timeout_milliseconds := 30000` — don't drop that or every run will time out (the function may still finish server-side, but you lose the status/response). Extensions required: `pg_cron` + `pg_net` (both enabled).
+**Gotcha:** `net.http_post` defaults to a **5000 ms timeout**, and `sync-extras` takes 2-4 s. The job sets `timeout_milliseconds := 30000` — don't drop that or every run will time out (the function may still finish server-side, but you lose the status/response). Extensions required: `pg_cron` + `pg_net` (both enabled).
 
-### ⚠️ Known latent bug: upsert can NULL-overwrite a good value
+### Fixed 2026-11-06: upsert erased older active minutes and resting HR
 
-`sync-extras` builds per-date row objects and only sets a metric key when a value was found (`if (bpm != null) ensureDate(date).resting_hr_bpm = ...`). It then calls `supabase.from('activity').upsert(rows, { onConflict: 'date' })`.
+`sync-extras` builds per-date row objects and only sets a metric key when a value was found. It used to call `supabase.from('activity').upsert(rows, { onConflict: 'date' })`, which sends `NULL` for keys a row omits whenever another row in the batch has them.
 
-supabase-js defaults to `defaultToNull: true`, and PostgREST builds the column list from the **union of keys across the whole batch**. So if one date in the batch has `resting_hr_bpm` and another (recent, still-lagging) date omits it, the column enters the statement and the omitting row sends `NULL` — the `ON CONFLICT DO UPDATE` then writes `NULL` over any existing good value for that date.
+`active-minutes` and `heart-rate` only cover 14 days while the batch covers 30, so **every run blanked those two columns on all older days**. History before about 10-24 was lost this way, then restored the same day by re-syncing 2026-05-04 onward in 14-day chunks.
 
-- **Not** the cause of the "stale resting HR" symptom above (that's latency). This is a separate regression risk: low frequency, but it can *erase* data.
-- For it to bite: a date must already hold a good value, then come back empty from Google in a *later* batch that also contains that metric for other dates.
-
-**Recommended fix — COALESCE upsert via an RPC** (a missing metric can then never erase an existing one):
-```sql
-create or replace function upsert_activity(rows jsonb)
-returns void language sql as $$
-  insert into activity as a (date, km, active_minutes, resting_hr_bpm, hrv_rmssd, spo2_pct)
-  select (r->>'date')::date, (r->>'km')::numeric, (r->>'active_minutes')::int,
-         (r->>'resting_hr_bpm')::int, (r->>'hrv_rmssd')::numeric, (r->>'spo2_pct')::numeric
-  from jsonb_array_elements(rows) r
-  on conflict (date) do update set
-    km             = coalesce(excluded.km,             a.km),
-    active_minutes = coalesce(excluded.active_minutes, a.active_minutes),
-    resting_hr_bpm = coalesce(excluded.resting_hr_bpm, a.resting_hr_bpm),
-    hrv_rmssd      = coalesce(excluded.hrv_rmssd,      a.hrv_rmssd),
-    spo2_pct       = coalesce(excluded.spo2_pct,       a.spo2_pct);
-$$;
-```
-Then call `supabase.rpc('upsert_activity', { rows })` instead of `.upsert()`. Before committing, verify the exact PostgREST missing-key behavior for the installed `@supabase/supabase-js` version rather than assuming.
+It now calls `supabase.rpc('upsert_activity', { rows })` (`supabase/migrations/20261106120000_upsert_activity.sql`), where `COALESCE` keeps the stored value when a metric is missing. Only `service_role` can execute it. Consequence: sync can correct a metric but can never clear one.
 
 ---
 
@@ -527,7 +510,7 @@ Source: `supabase/functions/sync-sleep/index.ts`. Deploy:
 supabase functions deploy sync-sleep --project-ref rkxorbsusqfhlhrlajlj --no-verify-jwt
 ```
 
-Default: syncs last 30 days. Accepts optional `{ startDate, endDate }` body. Returns `{ synced, upsertError }`.
+Default: syncs last 30 days. Accepts optional `{ startDate, endDate }` body. Reads every page in the window through a `sleep.interval.civil_end_time` filter (at most 25 sessions per page). Returns `{ synced, upsertError }`, or status 502 if Google refuses.
 
 Pipeline:
 1. GET all sleep data points (no date filter — API returns everything)
@@ -552,7 +535,7 @@ Below the weekly sleep bar, a **RECOVERY — 30 DAYS** card shows SVG line chart
 - "Not enough data yet" shown for metrics with < 2 data points
 - HRV: purple `#b47fdb`, unit ms RMSSD — averaged across all readings per day
 - SpO₂: blue `#5ba4e6`, unit % min — minimum per day (catches overnight dips), artifact filter rejects readings < 80%
-- Resting HR: red `#e87a8a`, unit bpm avg — from `heart-rate` daily rollup
+- Resting HR: red `#e87a8a`, unit bpm — from `daily-resting-heart-rate`
 
 **HRV data availability note:** Google Health only retains ~1 night of raw HRV data points (the list endpoint returns up to ~156 points, all from last night). Historical HRV accumulates one day at a time as you sync. SpO₂ has full paginated history available.
 

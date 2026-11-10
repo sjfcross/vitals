@@ -143,7 +143,7 @@ All sync runs as Supabase Edge Functions, triggered manually from the app (butto
 | Function | What it does |
 |---|---|
 | `sync-steps` | Fetches daily step count from Google Health `steps` dailyRollUp → `activity` table |
-| `sync-extras` | Fetches distance, active_minutes, resting_hr_bpm, hrv_rmssd, spo2_pct → `activity` table. Resting HR lags in Google Health by a few days, so the `nightly-sync-extras` pg_cron job (jobid 1) re-runs this nightly at 01:00 UTC to backfill — `select * from cron.job_run_details where jobid=1`. Can also be re-run manually anytime. ⚠️ Has a latent NULL-overwrite upsert bug. See README "Known latent bug". |
+| `sync-extras` | Fetches distance, active_minutes, resting_hr_bpm, hrv_rmssd, spo2_pct → `activity` table. Resting HR lags in Google Health by a few days, so the `nightly-sync-extras` pg_cron job (jobid 1) re-runs this nightly at 01:00 UTC to backfill — `select * from cron.job_run_details where jobid=1`. Can also be re-run manually anytime. Saves through the `upsert_activity` RPC so a missing value cannot erase a stored one. |
 | `sync-sleep` | Fetches sleep sessions from Google Health → `sleep` table. Keeps every session per day: longest = night (`is_nap=false`), the rest = naps (`is_nap=true`). Upserts on `(date, sleep_start)`. |
 | `probe-health` | Debug/exploration function — currently probes HR data shape (see below) |
 
@@ -155,7 +155,7 @@ Deploy command: `npx supabase functions deploy <name> --project-ref rkxorbsusqfh
 
 **Daily rollup (`heart-rate` dailyRollUp):**
 - Returns `beatsPerMinuteAvg` (float), `beatsPerMinuteMax` (int), `beatsPerMinuteMin` (int) per day ✅
-- Currently only `beatsPerMinuteAvg` is saved to `activity.resting_hr_bpm` — min/max not yet stored
+- Not saved. `activity.resting_hr_bpm` now comes from `daily-resting-heart-rate`; the rollup's average, min and max are not stored
 
 **Intraday raw (`heart-rate` list endpoint):**
 - ~1–2 second granularity from Inspire 3 (PASSIVELY_MEASURED via FITBIT platform)
