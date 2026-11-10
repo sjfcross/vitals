@@ -167,9 +167,8 @@ export function Activity({ activity, profile, date, today, onSave, onDateChange,
     try {
       const data = await onSync()
       setSyncMsg(data.synced > 0 ? `Synced ${data.synced} day${data.synced !== 1 ? 's' : ''}` : 'No new data')
-      reloadWeek()
     } catch (err) { setSyncMsg('Sync failed'); console.error('VITALS: sync error', err) }
-    finally { setSyncing(false); setTimeout(() => setSyncMsg(null), 3000) }
+    finally { reloadWeek(); setSyncing(false); setTimeout(() => setSyncMsg(null), 3000) }
   }
 
   async function handleSyncHr() {

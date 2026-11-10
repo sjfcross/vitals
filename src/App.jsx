@@ -75,7 +75,9 @@ function AppInner() {
   }
 
   async function syncAll() {
-    const [stepsData, extrasData] = await Promise.all([syncSteps(), syncExtras()])
+    // Show steps as soon as they land; sync-extras is slower and can fail on its own.
+    const stepsDone = syncSteps().then(async data => { await reloadActivity(); return data })
+    const [stepsData, extrasData] = await Promise.all([stepsDone, syncExtras()])
     await reloadActivity()
     return { synced: stepsData.synced + extrasData.synced }
   }
