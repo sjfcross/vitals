@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { requireCaller, isIsoDate, badDate } from '../_shared/auth.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -25,6 +26,8 @@ Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
   try {
+    const denied = await requireCaller(req)
+    if (denied) return denied
     const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
 
     // Filter window — default last 30 days
@@ -32,6 +35,8 @@ Deno.serve(async (req) => {
     const startDate = body.startDate ?? (() => {
       const d = new Date(); d.setDate(d.getDate() - 30); return d.toISOString().split('T')[0]
     })()
+
+    if (!isIsoDate(startDate) || !isIsoDate(endDate)) return badDate()
 
     const accessToken = await getAccessToken()
 

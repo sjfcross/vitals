@@ -58,21 +58,22 @@ function AppInner() {
   const { activity, save: saveActivity, reload: reloadActivity } = useActivity(date)
   const { sleep, naps, reload: reloadSleep } = useSleep(date)
 
-  async function syncSteps() {
-    const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/sync-steps`
-    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+  // The sync functions only answer a logged-in session (or the nightly cron job),
+  // so every call carries the current access token.
+  async function callSync(name, failMsg) {
+    const { data: { session } } = await supabase.auth.getSession()
+    const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/${name}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token ?? ''}` },
+      body: '{}',
+    })
     const data = await res.json()
-    if (!res.ok) throw new Error(data.error ?? 'Sync failed')
+    if (!res.ok) throw new Error(data.error ?? failMsg)
     return data
   }
 
-  async function syncExtras() {
-    const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/sync-extras`
-    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
-    const data = await res.json()
-    if (!res.ok) throw new Error(data.error ?? 'Sync extras failed')
-    return data
-  }
+  const syncSteps = () => callSync('sync-steps', 'Sync failed')
+  const syncExtras = () => callSync('sync-extras', 'Sync extras failed')
 
   async function syncAll() {
     // Show steps as soon as they land; sync-extras is slower and can fail on its own.
@@ -82,19 +83,10 @@ function AppInner() {
     return { synced: stepsData.synced + extrasData.synced }
   }
 
-  async function syncHrIntraday() {
-    const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/sync-hr-intraday`
-    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
-    const data = await res.json()
-    if (!res.ok) throw new Error(data.error ?? 'HR sync failed')
-    return data
-  }
+  const syncHrIntraday = () => callSync('sync-hr-intraday', 'HR sync failed')
 
   async function syncSleep() {
-    const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/sync-sleep`
-    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
-    const data = await res.json()
-    if (!res.ok) throw new Error(data.error ?? 'Sync failed')
+    const data = await callSync('sync-sleep', 'Sync failed')
     await reloadSleep()
     return data
   }

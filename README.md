@@ -272,11 +272,16 @@ supabase functions deploy sync-steps --project-ref rkxorbsusqfhlhrlajlj --no-ver
 
 ### ⚠️ All sync functions MUST be deployed with `verify_jwt: false`
 
-The app calls every edge function with a raw `fetch` that sends **only `Content-Type` — no `Authorization` / `apikey` header** (see `App.jsx` → `syncSteps`, `syncExtras`, `syncSleep`, `syncHrIntraday`). If a function is deployed with JWT verification **on**, that call returns **401** and the tab shows **"Sync failed"** (for the Move tab, `syncAll` runs steps+extras via `Promise.all`, so a single 401 fails the whole sync even if the other succeeded).
+The gateway's JWT check stays **off**: it accepts the publishable key, which is public, so it protects nothing, and the nightly cron job has no user session. The real check is in code. Every sync function calls `requireCaller()` (`supabase/functions/_shared/auth.ts`) first and answers only:
+
+- the app, which sends the logged-in session token as `Authorization: Bearer …` (`App.jsx` → `callSync`), verified with `auth.getUser()`;
+- the nightly cron job, which sends the `CRON_SECRET` function secret as `x-cron-secret`.
+
+Anything else gets **401 `Unauthorized`**. A manual test call therefore needs the cron secret header; the anon key no longer works. Responses carry counts only, never the synced rows, and `startDate`/`endDate` must be `YYYY-MM-DD`.
 
 - **CLI:** always pass `--no-verify-jwt`.
 - **Supabase MCP `deploy_edge_function` tool:** it **defaults `verify_jwt` to `true`** — you must explicitly pass `verify_jwt: false` every time, or you silently re-break sync.
-- **Debugging trap:** a `curl`/test call that includes the anon key as a Bearer token will *pass* JWT verification and look healthy, masking the bug. Reproduce the failure by calling with **no auth header at all**, exactly like the app does.
+- **Debugging trap:** a 401 with body `{"error":"Unauthorized"}` comes from `requireCaller()` (missing or expired session, wrong cron secret); a 401 with `UNAUTHORIZED_NO_AUTH_HEADER` comes from the gateway and means the function was deployed with JWT verification on.
 - This 401 is **distinct** from the weekly Google-token expiry (`invalid_grant`, see OAuth section) — a 401 means the function rejected the request before any Google call; `invalid_grant` means the function ran but the refresh token is dead.
 
 *(History: on 2026-06-19 both `sync-extras` and `sync-sleep` got silently flipped to `verify_jwt: true` by MCP redeploys, breaking the Move and Sleep tabs until redeployed with `verify_jwt: false`.)*
@@ -379,7 +384,7 @@ If recent rows have `resting_hr_bpm = null` but older rows have values, it's thi
 
 **Fix (immediate):** just re-run the function — it backfills the whole window:
 ```powershell
-$h = @{ Authorization = "Bearer <ANON_KEY>"; "Content-Type"="application/json" }
+$h = @{ "x-cron-secret" = "<CRON_SECRET>"; "Content-Type"="application/json" }
 Invoke-RestMethod -Uri "https://rkxorbsusqfhlhrlajlj.supabase.co/functions/v1/sync-extras" -Method Post -Headers $h -Body '{"startDate":"2026-06-01","endDate":"2026-06-10"}'
 ```
 Then refresh the app. (Verified 2026-06-10: re-running backfilled 06-05→06-10 resting HR that the daily syncs had missed.)
