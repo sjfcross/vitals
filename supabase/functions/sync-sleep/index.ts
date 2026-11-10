@@ -35,17 +35,26 @@ Deno.serve(async (req) => {
 
     const accessToken = await getAccessToken()
 
-    const resp = await fetch(
-      'https://health.googleapis.com/v4/users/me/dataTypes/sleep/dataPoints',
-      { headers: { 'Authorization': `Bearer ${accessToken}` } }
-    )
-    const data = await resp.json()
-    if (!resp.ok) return new Response(
-      JSON.stringify({ error: `Google Health API ${resp.status}`, rawResponse: data }),
-      { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
+    // Read every page in the window. Stopping at the first page left older nights unrefreshed
+    // and could flag a nap as a night when a day split across pages.
+    const dayAfterEnd = new Date(new Date(endDate).getTime() + 86400000).toISOString().split('T')[0]
+    const dataPoints: any[] = []
+    let pageToken: string | null = null
+    do {
+      const url = new URL('https://health.googleapis.com/v4/users/me/dataTypes/sleep/dataPoints')
+      url.searchParams.set('page_size', '25')
+      url.searchParams.set('filter', `sleep.interval.civil_end_time >= "${startDate}" AND sleep.interval.civil_end_time < "${dayAfterEnd}"`)
+      if (pageToken) url.searchParams.set('page_token', pageToken)
 
-    const dataPoints: any[] = data.dataPoints ?? []
+      const resp = await fetch(url.toString(), { headers: { 'Authorization': `Bearer ${accessToken}` } })
+      const data = await resp.json()
+      if (!resp.ok) return new Response(
+        JSON.stringify({ error: `Google Health API ${resp.status}`, rawResponse: data }),
+        { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+      dataPoints.push(...(data.dataPoints ?? []))
+      pageToken = data.nextPageToken ?? null
+    } while (pageToken)
 
     const rows = dataPoints
       .filter((dp: any) => dp.sleep?.interval?.startTime)
