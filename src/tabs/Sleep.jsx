@@ -393,7 +393,7 @@ export function Sleep({ sleep, naps = [], date, today, onDateChange, onSync }) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             {[
               { field: 'hrv_rmssd',     color: '#b47fdb', label: 'HRV',       unit: 'ms RMSSD', decimals: 1 },
-              { field: 'resting_hr_bpm',color: '#e87a8a', label: 'Resting HR', unit: 'bpm avg',  decimals: 0 },
+              { field: 'resting_hr_bpm',color: '#e87a8a', label: 'Resting HR', unit: 'bpm', decimals: 0 },
             ].map(({ field, color, label, unit, decimals }) => {
               const hasData = recoveryData.some(d => d[field] != null)
               if (!hasData) return null

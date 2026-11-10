@@ -51,14 +51,17 @@ async function fetchDailyRollup(accessToken: string, dataType: string, startDate
   return { ok: resp.ok, status: resp.status, data }
 }
 
-async function fetchListAll(accessToken: string, dataType: string): Promise<{ ok: boolean; dataPoints: any[] }> {
+// Page size and filter keep this to one or two requests. Without a filter, paging the full
+// SpO2 history took ~145 s. Field names are snake_case: the camelCase form returns 400.
+async function fetchListAll(accessToken: string, dataType: string, filter: string): Promise<{ ok: boolean; dataPoints: any[] }> {
   const allPoints: any[] = []
   let pageToken: string | null = null
   let ok = true
 
   do {
     const url = new URL(`https://health.googleapis.com/v4/users/me/dataTypes/${dataType}/dataPoints`)
-    url.searchParams.set('page_size', '200')
+    url.searchParams.set('page_size', '10000')
+    url.searchParams.set('filter', filter)
     if (pageToken) url.searchParams.set('page_token', pageToken)
 
     const resp = await fetch(url.toString(), { headers: { 'Authorization': `Bearer ${accessToken}` } })
@@ -106,9 +109,7 @@ Deno.serve(async (req) => {
 
     const accessToken = await getAccessToken()
 
-    // active-minutes AND heart-rate daily rollups are capped at 14 days by the API.
-    // Requesting a wider window returns no rollupDataPoints (ok but empty), which silently
-    // dropped resting HR for every day. Verified empirically 2026-06-19: 14d works, 30d → 0 rows.
+    // The active-minutes daily rollup is capped at 14 days by the API.
     const cap14StartDate = (() => {
       const d = new Date(endDate)
       d.setDate(d.getDate() - 13)
@@ -116,13 +117,25 @@ Deno.serve(async (req) => {
       return (d > s ? d : s).toISOString().split('T')[0]
     })()
 
+    // The filter's upper bound is exclusive, so include endDate by stopping at the next day.
+    const dayAfterEnd = new Date(new Date(endDate).getTime() + 86400000).toISOString().split('T')[0]
+    const sampleFilter = (field: string) =>
+      `${field}.sample_time.civil_time >= "${startDate}" AND ${field}.sample_time.civil_time < "${dayAfterEnd}"`
+    const dailyFilter = (field: string) =>
+      `${field}.date >= "${startDate}" AND ${field}.date < "${dayAfterEnd}"`
+
     const [distResult, amResult, hrResult, hrvResult, spo2Result] = await Promise.all([
       fetchDailyRollup(accessToken, 'distance', startDate, endDate).catch(e => ({ ok: false, status: 0, data: { error: e.message } })),
       fetchDailyRollup(accessToken, 'active-minutes', cap14StartDate, endDate).catch(e => ({ ok: false, status: 0, data: { error: e.message } })),
-      fetchDailyRollup(accessToken, 'heart-rate', cap14StartDate, endDate).catch(e => ({ ok: false, status: 0, data: { error: e.message } })),
-      fetchListAll(accessToken, 'heart-rate-variability').catch(() => ({ ok: false, dataPoints: [] })),
-      fetchListAll(accessToken, 'oxygen-saturation').catch(() => ({ ok: false, dataPoints: [] })),
+      fetchListAll(accessToken, 'daily-resting-heart-rate', dailyFilter('daily_resting_heart_rate')).catch(() => ({ ok: false, dataPoints: [] })),
+      fetchListAll(accessToken, 'heart-rate-variability', sampleFilter('heart_rate_variability')).catch(() => ({ ok: false, dataPoints: [] })),
+      fetchListAll(accessToken, 'oxygen-saturation', sampleFilter('oxygen_saturation')).catch(() => ({ ok: false, dataPoints: [] })),
     ])
+
+    // A failed metric must not look like a successful sync with no data.
+    const failed = Object.entries({ distance: distResult, activeMinutes: amResult, restingHr: hrResult, hrv: hrvResult, spo2: spo2Result })
+      .filter(([, r]) => !r.ok)
+      .map(([name]) => name)
 
     const byDate: Record<string, { date: string; km?: number; active_minutes?: number; resting_hr_bpm?: number; hrv_rmssd?: number; spo2_pct?: number }> = {}
 
@@ -154,14 +167,14 @@ Deno.serve(async (req) => {
       }
     }
 
-    // Resting HR (daily rollup average)
+    // Resting HR: Fitbit's own daily value (not the heart-rate rollup, which is the all-day average)
     if (hrResult.ok) {
-      for (const dp of hrResult.data.rollupDataPoints ?? []) {
-        const date = parseDateFromDp(dp)
-        if (!date) continue
-        const hr = dp.heartRate ?? dp.heart_rate
-        const bpm = hr?.beatsPerMinuteAvg ?? hr?.beatsPerMinuteMin ?? hr?.bpm ?? hr?.average ?? hr?.value
-        if (bpm != null) ensureDate(date).resting_hr_bpm = Math.round(parseFloat(bpm))
+      for (const dp of hrResult.dataPoints) {
+        const d = dp.dailyRestingHeartRate?.date
+        const bpm = dp.dailyRestingHeartRate?.beatsPerMinute
+        if (!d || bpm == null) continue
+        const date = `${d.year}-${String(d.month).padStart(2,'0')}-${String(d.day).padStart(2,'0')}`
+        ensureDate(date).resting_hr_bpm = parseInt(bpm)
       }
     }
 
@@ -208,23 +221,17 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     )
 
-    // ⚠️ LATENT BUG (see README "Known latent bug: upsert can NULL-overwrite"):
-    // Row objects only carry a metric key when a value was found. supabase-js defaults to
-    // defaultToNull:true and PostgREST uses the UNION of keys across the batch, so a recent
-    // still-lagging date that omits e.g. resting_hr_bpm sends NULL and can overwrite a good
-    // value already in the table. Fix is a COALESCE upsert via an upsert_activity() RPC.
-    // Also note: resting HR lags in Google Health by a few days, and this function only runs
-    // when the app is opened (no scheduled job) — re-run it to backfill stale days.
+    // Row objects only carry a metric key when a value was found, and active-minutes only
+    // covers 14 days. A plain .upsert() would send NULL for the missing keys
+    // and erase older values, so this goes through a COALESCE upsert instead.
     let upsertError = null
     if (rows.length > 0) {
-      const { error } = await supabase
-        .from('activity')
-        .upsert(rows, { onConflict: 'date' })
+      const { error } = await supabase.rpc('upsert_activity', { rows })
       upsertError = error
     }
 
     return new Response(
-      JSON.stringify({ synced: rows.length, rows, upsertError }),
+      JSON.stringify({ synced: rows.length, rows, upsertError, failed }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     )
   } catch (err) {
